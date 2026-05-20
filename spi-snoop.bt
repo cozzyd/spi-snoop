@@ -1,0 +1,128 @@
+#!/usr/bin/env bpftrace
+/*
+ * spi-snoop.bt — log SPI transactions via eBPF.
+ *
+ * Usage (needs CAP_BPF / root):
+ *   sudo bpftrace spi-snoop.bt              # all SPI buses
+ *   sudo bpftrace spi-snoop.bt 0            # only bus 0
+ *   sudo bpftrace spi-snoop.bt 0 1          # only bus 0, chip-select 1
+ *
+ * To raise the per-buffer hex-dump cap above bpftrace's default 64 bytes:
+ *   sudo BPFTRACE_MAX_STRLEN=256 bpftrace spi-snoop.bt
+ * (The kernel tracepoint itself truncates tx_buf / rx_buf to
+ *  SPI_TRACE_TRUNC_LEN, which is 64 bytes in mainline.)
+ *
+ * Output columns:
+ *   TIME  EVENT       BUS  CS  DETAIL
+ *
+ * Events:
+ *   SYSC read/write/ioctl   userspace syscall entry on /dev/spidevN.M
+ *   MSG  start/done         a struct spi_message hits the controller
+ *   XFER tx                 individual transfer's outbound bytes (from
+ *                           spi:spi_transfer_start)
+ *   XFER rx                 individual transfer's inbound bytes (from
+ *                           spi:spi_transfer_stop)
+ *
+ * SPI_IOC_MESSAGE(N) is decoded by inspecting the ioctl number
+ * (type=='k', nr==0).  The N is recovered from the _IOC_SIZE field by
+ * dividing by sizeof(struct spi_ioc_transfer) == 32 (64-bit kernel ABI).
+ */
+
+BEGIN
+{
+	printf("Tracing SPI transactions");
+	if ($# >= 1) { printf(" bus=%d", $1); }
+	if ($# >= 2) { printf(" cs=%d",  $2); }
+	printf(" ... Ctrl-C to exit.\n\n");
+	printf("%-15s %-11s %3s %3s  %s\n", "TIME", "EVENT", "BUS", "CS", "DETAIL");
+}
+
+/* ------------------------------------------------------------------ *
+ *  Kernel-side SPI tracepoints — these see every transfer.
+ * ------------------------------------------------------------------ */
+
+tracepoint:spi:spi_message_start
+{
+	if ($# >= 1 && args->bus_num     != $1) { return; }
+	if ($# >= 2 && args->chip_select != $2) { return; }
+	printf("%-15s %-11s %3d %3d\n",
+	    strftime("%H:%M:%S.%f", nsecs), "MSG  start",
+	    args->bus_num, args->chip_select);
+}
+
+tracepoint:spi:spi_message_done
+{
+	if ($# >= 1 && args->bus_num     != $1) { return; }
+	if ($# >= 2 && args->chip_select != $2) { return; }
+	printf("%-15s %-11s %3d %3d  actual_length=%u\n",
+	    strftime("%H:%M:%S.%f", nsecs), "MSG  done",
+	    args->bus_num, args->chip_select,
+	    args->actual_length);
+}
+
+tracepoint:spi:spi_transfer_start
+{
+	if ($# >= 1 && args->bus_num     != $1) { return; }
+	if ($# >= 2 && args->chip_select != $2) { return; }
+	$n = args->len < 64 ? args->len : 64;
+	printf("%-15s %-11s %3d %3d  len=%u speed=%u mode=0x%x bits=%u tx=%r\n",
+	    strftime("%H:%M:%S.%f", nsecs), "XFER tx",
+	    args->bus_num, args->chip_select,
+	    args->len, args->speed_hz, args->mode, args->bits_per_word,
+	    buf(args->tx_buf, $n));
+}
+
+tracepoint:spi:spi_transfer_stop
+{
+	if ($# >= 1 && args->bus_num     != $1) { return; }
+	if ($# >= 2 && args->chip_select != $2) { return; }
+	$n = args->len < 64 ? args->len : 64;
+	printf("%-15s %-11s %3d %3d  len=%u rx=%r\n",
+	    strftime("%H:%M:%S.%f", nsecs), "XFER rx",
+	    args->bus_num, args->chip_select,
+	    args->len,
+	    buf(args->rx_buf, $n));
+}
+
+/* ------------------------------------------------------------------ *
+ *  spidev userspace syscall boundary.  These probes only fire for
+ *  file descriptors backed by /dev/spidevN.M, so they're cheap.
+ *  No bus/cs filter applied — the matching is left for visual
+ *  inspection alongside the MSG/XFER lines that follow.
+ * ------------------------------------------------------------------ */
+
+kprobe:spidev_read
+{
+	printf("%-15s %-11s          pid=%d comm=%s count=%lu\n",
+	    strftime("%H:%M:%S.%f", nsecs), "SYSC read",
+	    pid, comm, arg2);
+}
+
+kprobe:spidev_write
+{
+	printf("%-15s %-11s          pid=%d comm=%s count=%lu\n",
+	    strftime("%H:%M:%S.%f", nsecs), "SYSC write",
+	    pid, comm, arg2);
+}
+
+kprobe:spidev_ioctl
+{
+	$cmd  = (uint32)arg1;
+	$nr   = ($cmd >>  0) & 0xff;
+	$type = ($cmd >>  8) & 0xff;
+	$size = ($cmd >> 16) & 0x3fff;
+	/* SPI_IOC_MESSAGE(N) ==  _IOW('k', 0, char[N*sizeof(spi_ioc_transfer)]) */
+	if ($type == 0x6b && $nr == 0) {
+		printf("%-15s %-11s          pid=%d comm=%s SPI_IOC_MESSAGE n_xfers=%u\n",
+		    strftime("%H:%M:%S.%f", nsecs), "SYSC ioctl",
+		    pid, comm, $size / 32);
+	} else if ($type == 0x6b) {
+		printf("%-15s %-11s          pid=%d comm=%s SPI_IOC nr=%u cmd=0x%x\n",
+		    strftime("%H:%M:%S.%f", nsecs), "SYSC ioctl",
+		    pid, comm, $nr, $cmd);
+	} else {
+		printf("%-15s %-11s          pid=%d comm=%s cmd=0x%x\n",
+		    strftime("%H:%M:%S.%f", nsecs), "SYSC ioctl",
+		    pid, comm, $cmd);
+	}
+}
